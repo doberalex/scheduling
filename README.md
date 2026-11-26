@@ -110,6 +110,8 @@ Slash-команды оставлены как запасной вход:
 
 ## Git
 
+Для SSH-деплоя локальные `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_REMOTE_DIR` и `DEPLOY_SSH_PASSWORD` хранятся в `.deploy.env`. Файл исключён из Git и доступен только владельцу. `scripts/remote_with_password.exp` читает пароль из окружения, поэтому его не нужно передавать аргументом команды.
+
 Remote:
 
 ```bash
