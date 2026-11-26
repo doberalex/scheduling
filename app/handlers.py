@@ -835,9 +835,7 @@ async def handle_slot_selection(message: Message, state: dict[str, Any], text: s
     settings = await load_settings()
 
     if state["action"] == "replace_slot":
-        reserved_names = {item["name"] for item in slot["participants"] if item["is_minister_assignment"]}
-        excluded = reserved_names | (set(settings["ministers"]) if slot["slot_type"] == "sun" and reserved_names else set())
-        planned_people = [name for name in schedule_people(settings["people"]) if name not in excluded]
+        planned_people = schedule_people(settings["people"])
         pending_actions[message.from_user.id] = {
             "action": "replace_people",
             "year": state["year"],
@@ -845,8 +843,11 @@ async def handle_slot_selection(message: Message, state: dict[str, Any], text: s
             "slot_no": slot_no,
             "selected": [],
         }
+        prompt = "Выберите участников. Нажмите ✅ Готово, чтобы заменить список на выбранный."
+        if slot["slot_type"] == "sun":
+            prompt += " Выбор служителя заменит назначение ⛪ на эту дату."
         await message.answer(
-            "Выберите участников. Нажмите ✅ Готово, чтобы заменить список на выбранный.",
+            prompt,
             reply_markup=participants_keyboard(planned_people, include_done=True),
         )
     elif state["action"] == "attendance_slot":
@@ -874,24 +875,37 @@ async def handle_slot_selection(message: Message, state: dict[str, Any], text: s
 
 
 async def handle_replace_people(message: Message, state: dict[str, Any], text: str) -> None:
-    if text == "✅ Готово":
+    saved = await get_saved_schedule(state["year"], state["month"])
+    slot = next((item for item in saved["slots"] if item["slot_no"] == state["slot_no"]), None) if saved else None
+    if slot is None:
         pending_actions.pop(message.from_user.id, None)
+        await message.answer("Дата не найдена.")
+        return
+    settings = await load_settings()
+
+    if text == "✅ Готово":
+        selected_ministers = [name for name in state["selected"] if name in settings["ministers"]]
+        minister_name = selected_ministers[0] if slot["slot_type"] == "sun" and selected_ministers else None
+        names = [name for name in state["selected"] if name != minister_name]
         ok = await replace_slot_participants(
             state["year"],
             state["month"],
             state["slot_no"],
-            state["selected"],
+            names,
+            minister_name=minister_name,
         )
-        await message.answer("Список заменён." if ok else "Не удалось заменить список.")
+        if not ok:
+            await message.answer(
+                "Не удалось заменить список. Проверьте назначения служителей и интервалы отдыха.",
+                reply_markup=participants_keyboard(schedule_people(settings["people"]), include_done=True),
+            )
+            return
+        pending_actions.pop(message.from_user.id, None)
+        await message.answer("Список заменён.")
         await show_schedule(message, state["year"], state["month"])
         return
 
-    settings = await load_settings()
-    saved = await get_saved_schedule(state["year"], state["month"])
-    slot = next((item for item in saved["slots"] if item["slot_no"] == state["slot_no"]), None) if saved else None
-    reserved_names = {item["name"] for item in slot["participants"] if item["is_minister_assignment"]} if slot else set()
-    excluded = reserved_names | (set(settings["ministers"]) if slot and slot["slot_type"] == "sun" and reserved_names else set())
-    planned_people = [name for name in schedule_people(settings["people"]) if name not in excluded]
+    planned_people = schedule_people(settings["people"])
 
     if text not in planned_people:
         await message.answer("Выберите участника из списка.")
@@ -901,6 +915,8 @@ async def handle_replace_people(message: Message, state: dict[str, Any], text: s
         state["selected"].remove(text)
         marker = "убран"
     else:
+        if slot["slot_type"] == "sun" and text in settings["ministers"]:
+            state["selected"] = [name for name in state["selected"] if name not in settings["ministers"]]
         state["selected"].append(text)
         marker = "добавлен"
 

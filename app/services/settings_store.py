@@ -657,7 +657,9 @@ async def set_schedule_status(year: int, month: int, status: str) -> bool:
     return True
 
 
-async def replace_slot_participants(year: int, month: int, slot_no: int, names: list[str]) -> bool:
+async def replace_slot_participants(
+    year: int, month: int, slot_no: int, names: list[str], minister_name: str | None = None,
+) -> bool:
     await init_db()
     names = list(dict.fromkeys(names))
     db_pool = await connect_db()
@@ -681,43 +683,94 @@ async def replace_slot_participants(year: int, month: int, slot_no: int, names: 
                 (slot_id,),
             )
             reserved_names = {row[0] for row in await cursor.fetchall()}
-            if reserved_names:
+            await cursor.execute("SELECT slot_type FROM schedule_slots WHERE id=%s", (slot_id,))
+            slot_type = (await cursor.fetchone())[0]
+            if slot_type == "sun":
                 await cursor.execute("SELECT name FROM schedule_participants WHERE is_active=1 AND is_minister=1")
                 active_ministers = {row[0] for row in await cursor.fetchall()}
             else:
                 active_ministers = set()
             if (reserved_names | active_ministers).intersection(names):
                 return False
-
-            await cursor.execute(
-                "DELETE FROM schedule_slot_participants WHERE slot_id=%s AND is_scheduled=1 AND is_minister_assignment=0",
-                (slot_id,),
-            )
-
-            for sort_order, name in enumerate(names, start=1):
-                participant_id = await _participant_id(cursor, name)
+            if minister_name:
+                if slot_type != "sun" or minister_name not in active_ministers:
+                    return False
                 await cursor.execute(
                     """
-                    INSERT INTO schedule_slot_participants
-                        (slot_id, participant_id, is_scheduled, attendance_status, sort_order)
-                    VALUES (%s, %s, 1, 'planned', %s)
-                    ON DUPLICATE KEY UPDATE
-                        is_scheduled=1,
-                        is_minister_assignment=0,
-                        attendance_status='planned',
-                        sort_order=VALUES(sort_order)
+                    SELECT COUNT(*) FROM schedule_slots s
+                    JOIN schedule_slot_participants sp ON sp.slot_id=s.id
+                    JOIN schedule_participants p ON p.id=sp.participant_id
+                    WHERE s.schedule_id=%s AND ABS(s.slot_no - %s)=1 AND p.name=%s
                     """,
-                    (slot_id, participant_id, sort_order),
+                    (schedule_id, slot_no, minister_name),
                 )
-                await _log_attendance_event(
-                    cursor,
-                    schedule_id,
-                    slot_id,
-                    participant_id,
-                    True,
-                    "planned",
-                    "replace_slot",
+                if (await cursor.fetchone())[0] > 0:
+                    return False
+            if slot_type == "sun" and (reserved_names or minister_name):
+                await cursor.execute(
+                    """
+                    SELECT p.name FROM schedule_slot_participants sp
+                    JOIN schedule_participants p ON p.id=sp.participant_id
+                    WHERE sp.slot_id=%s AND sp.is_scheduled=0 AND p.is_active=1 AND p.is_minister=1
+                    """,
+                    (slot_id,),
                 )
+                extra_ministers = {row[0] for row in await cursor.fetchall()}
+                chosen_minister = minister_name or next(iter(reserved_names))
+                if extra_ministers - {chosen_minister}:
+                    return False
+
+            await conn.begin()
+            try:
+                await cursor.execute(
+                    "DELETE FROM schedule_slot_participants WHERE slot_id=%s AND is_scheduled=1 AND is_minister_assignment=0",
+                    (slot_id,),
+                )
+                if minister_name and minister_name not in reserved_names:
+                    await cursor.execute(
+                        "DELETE FROM schedule_slot_participants WHERE slot_id=%s AND is_minister_assignment=1",
+                        (slot_id,),
+                    )
+                    participant_id = await _participant_id(cursor, minister_name)
+                    await cursor.execute(
+                        """
+                        INSERT INTO schedule_slot_participants
+                            (slot_id, participant_id, is_scheduled, is_minister_assignment, attendance_status, sort_order)
+                        VALUES (%s, %s, 1, 1, 'planned', 0)
+                        ON DUPLICATE KEY UPDATE
+                            is_scheduled=1, is_minister_assignment=1,
+                            attendance_status='planned', sort_order=0
+                        """,
+                        (slot_id, participant_id),
+                    )
+                    await _log_attendance_event(
+                        cursor, schedule_id, slot_id, participant_id,
+                        True, "planned", "replace_minister", True,
+                    )
+
+                for sort_order, name in enumerate(names, start=1):
+                    participant_id = await _participant_id(cursor, name)
+                    await cursor.execute(
+                        """
+                        INSERT INTO schedule_slot_participants
+                            (slot_id, participant_id, is_scheduled, attendance_status, sort_order)
+                        VALUES (%s, %s, 1, 'planned', %s)
+                        ON DUPLICATE KEY UPDATE
+                            is_scheduled=1,
+                            is_minister_assignment=0,
+                            attendance_status='planned',
+                            sort_order=VALUES(sort_order)
+                        """,
+                        (slot_id, participant_id, sort_order),
+                    )
+                    await _log_attendance_event(
+                        cursor, schedule_id, slot_id, participant_id,
+                        True, "planned", "replace_slot",
+                    )
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
 
     return True
 
