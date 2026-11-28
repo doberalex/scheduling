@@ -18,3 +18,5 @@ if __name__ == "__main__":
             print("Bot stopped after an error. Restarting process in 30 seconds...", flush=True)
             time.sleep(30)
             os.execv(sys.executable, [sys.executable, *sys.argv])
+        else:
+            break
